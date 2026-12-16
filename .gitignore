@@ -1,0 +1,30 @@
+# Binarios: nao vao no codigo, vao na aba Releases do GitHub
+*.so
+*.dll
+*.dylib
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+test_fila
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# Editores e sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Segredos: NUNCA suba senhas ou chaves
+.env
+*.key
+*.pem
