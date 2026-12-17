@@ -46,7 +46,7 @@ check-license:
 	@echo "OK: cabecalhos MPL encontrados."
 
 test: all
-	python3 -m unittest -v test_pipeline.py
+	python3 -m unittest -v test_pipeline.py test_app.py
 	$(CXX) $(CXXFLAGS) -o test_spsc test_spsc.cpp -pthread
 	./test_spsc
 	rm -f test_spsc

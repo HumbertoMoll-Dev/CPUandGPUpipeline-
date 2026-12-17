@@ -1,0 +1,37 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-cpu-fallback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check MPL headers
+        run: make check-license
+      - name: Build without requiring OpenCL
+        run: make
+      - name: Run API tests
+        run: make test
+      - name: Upload library
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmotor-grafico-linux
+          path: libmotor_grafico.so
+
+  linux-opencl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCL CPU runtime
+        run: sudo apt-get update && sudo apt-get install -y ocl-icd-opencl-dev pocl-opencl-icd
+      - name: Build with OpenCL
+        run: make clean && make info && make
+      - name: Run OpenCL API tests (fail if CPU fallback is used)
+        env:
+          PIPELINE_REQUIRE_OPENCL: "1"
+        run: make test

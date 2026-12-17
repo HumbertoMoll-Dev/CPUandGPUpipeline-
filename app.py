@@ -2,28 +2,33 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# CPUandGPUpipeline - App com janela (Release 2.0.0)
-# Verifica se o seu PC e compativel e mede a velocidade de envio de dados ao hardware.
+# CPUandGPUpipeline - App com janela
+# Verifica o que o seu PC consegue usar (GPU, OpenCL na CPU ou so CPU)
+# e mede a velocidade de processamento do motor.
 #
 #   python app.py            -> abre a janela
 #   python app.py --texto    -> mesmo teste, sem janela (terminal)
 #
 # SEGURANCA: este app so le informacoes e faz um teste pequeno (4 MB por vez).
 # Nao instala nada, nao altera configuracoes, nao pede senha, nao usa a internet.
+#
+# COMO ESTE ARQUIVO SE ORGANIZA
+#   1. LOGICA   - funcoes que conversam com o motor (nao dependem de janela).
+#   2. MODO TEXTO - usa a logica e imprime no terminal.
+#   3. JANELA   - usa a mesma logica, mas mostra numa janela (tkinter).
 
-import os
+import ctypes
 import platform
 import queue
 import sys
 import threading
+import time
 
-from main import caminho_biblioteca, carregar_motor
-
-VERSAO = "2.0.0"
-TIPOS = {1: "GPU", 2: "CPU"}
+# PipelineSession (do main.py) carrega a biblioteca C++ e liga/desliga o motor.
+from main import PipelineSession
 
 TEXTO_SEGURANCA = (
-    "Este app so le informacoes do seu PC e faz um teste pequeno de envio de dados. "
+    "Este app so le informacoes do seu PC e faz um teste pequeno de processamento. "
     "Ele NAO instala nada, NAO altera configuracoes do sistema, NAO pede senha "
     "e NAO usa a internet."
 )
@@ -31,12 +36,40 @@ TEXTO_SEGURANCA = (
 # nivel -> (titulo, cor)
 NIVEIS = {
     "ok": ("OK - Compativel", "#1b7f3b"),
-    "parcial": ("ATENCAO - Funciona em modo CPU", "#a35c00"),
+    "parcial": ("ATENCAO - Funciona sem GPU", "#a35c00"),
     "nao": ("NAO COMPATIVEL (seu PC nao foi alterado)", "#b00020"),
 }
 
+# O motor diz quem esta fazendo a conta (obterBackend). Aqui traduzimos
+# cada resposta para um nivel e uma mensagem que uma pessoa entende.
+BACKENDS = {
+    "GPU": ("ok", "Sua placa de video e compativel e esta sendo usada."),
+    "HYBRID": ("ok", "CPU e GPU estao trabalhando juntas nos lotes grandes."),
+    "OPENCL_CPU": ("parcial",
+                   "O OpenCL encontrou apenas a CPU. O motor funciona, "
+                   "mas sem aceleracao de GPU."),
+    "CPU": ("parcial",
+            "Nenhuma GPU OpenCL foi usada. O motor funciona na CPU. "
+            "Se voce tem placa de video, confira o DRIVERS.md."),
+}
+
+# Teste de velocidade: 1 milhao de numeros (float = 4 bytes => 4 MB), 20 vezes.
+TAMANHO_TESTE = 1_000_000
+REPETICOES = 20
+
 
 # ----------------------------- LOGICA (sem janela) -----------------------------
+
+def classificar(backend):
+    """Converte o nome do backend em (nivel, mensagem)."""
+    return BACKENDS.get(backend, ("parcial", f"Backend desconhecido: {backend}"))
+
+
+def atualizar_backend(r, backend):
+    """Guarda no resultado 'r' qual backend o motor esta usando."""
+    r["backend"] = backend
+    r["nivel"], r["mensagem"] = classificar(backend)
+
 
 def verificar():
     """Liga o motor e descobre o que o PC tem. Nao altera nada no sistema."""
@@ -45,81 +78,96 @@ def verificar():
         "arquitetura": platform.machine(),
         "python": platform.python_version(),
         "nivel": "nao",
-        "dispositivo": "",
-        "tipo": "",
+        "backend": "",
+        "versao": "",
         "mensagem": "",
-        "motor": None,
+        "sessao": None,
     }
-    caminho = caminho_biblioteca()
-    if not os.path.exists(caminho):
-        r["mensagem"] = ("O arquivo do motor nao foi encontrado: "
-                         + os.path.basename(caminho)
-                         + ". Baixe o pacote completo na aba Releases.")
-        return r
     try:
-        motor = carregar_motor(caminho)
+        sessao = PipelineSession()
+    except FileNotFoundError as e:
+        # A biblioteca (.so / .dll / .dylib) ainda nao foi compilada.
+        r["mensagem"] = str(e)
+        return r
     except OSError as e:
         r["mensagem"] = f"Nao consegui carregar o motor: {e}"
         return r
-
-    if not motor.ligarMotorGrafico():
-        r["mensagem"] = ("Nenhum driver OpenCL foi encontrado. Instale o driver mais recente da sua "
-                         "placa de video, no site oficial (veja o DRIVERS.md), e tente de novo.")
+    except RuntimeError as e:
+        r["mensagem"] = f"O motor nao conseguiu iniciar: {e}"
         return r
 
-    r["motor"] = motor
-    if hasattr(motor, "nomeDispositivo"):
-        r["dispositivo"] = (motor.nomeDispositivo() or b"").decode("utf-8", "replace")
-        r["tipo"] = TIPOS.get(motor.tipoDispositivoAtual(), "")
-    if r["tipo"] == "GPU":
-        r["nivel"] = "ok"
-        r["mensagem"] = "Sua placa de video e compativel."
-    else:
-        r["nivel"] = "parcial"
-        r["mensagem"] = ("Nenhuma GPU compativel foi encontrada. O motor funciona, "
-                         "mas usando a CPU, sem aceleracao de GPU.")
+    r["sessao"] = sessao
+    r["versao"] = sessao.version()
+    atualizar_backend(r, sessao.backend())
     return r
 
 
-def testar_velocidade(motor):
-    """Mede MB/s de envio de dados ao hardware. NAO e FPS de jogo. -1 se falhar."""
-    if motor is None or not hasattr(motor, "benchmarkTransferencia"):
+def testar_velocidade(r):
+    """Mede quantos MB/s o motor processa. NAO e FPS de jogo. Devolve -1 se falhar.
+
+    Em lotes grandes (8.192 valores ou mais) o motor pode dividir o trabalho
+    entre CPU e GPU (HYBRID). Por isso, depois do teste, lemos o backend de novo.
+    """
+    sessao = r.get("sessao")
+    if sessao is None:
         return -1.0
-    return motor.benchmarkTransferencia(1_000_000, 50)  # 4 MB x 50 envios
+
+    lib = sessao.lib
+    n = TAMANHO_TESTE
+    entrada = (ctypes.c_float * n)()   # n zeros
+    saida = (ctypes.c_float * n)()
+
+    # Uma rodada de aquecimento, que nao entra na medida.
+    if lib.processarGeometria(entrada, n, saida, 2.0) != 0:
+        return -1.0
+
+    inicio = time.perf_counter()
+    for _ in range(REPETICOES):
+        if lib.processarGeometria(entrada, n, saida, 2.0) != 0:
+            return -1.0
+    tempo = time.perf_counter() - inicio
+
+    atualizar_backend(r, sessao.backend())
+    if tempo <= 0:
+        return -1.0
+    megabytes = n * ctypes.sizeof(ctypes.c_float) * REPETICOES / (1024 * 1024)
+    return megabytes / tempo
 
 
 def montar_relatorio(r, mbs=None):
     linhas = [
-        f"CPU and GPU Pipeline {VERSAO}",
+        f"CPU and GPU Pipeline {r['versao']}".strip(),
         f"Resultado: {NIVEIS[r['nivel']][0]}",
         f"Sistema: {r['sistema']} ({r['arquitetura']})",
         f"Python: {r['python']}",
     ]
-    if r["dispositivo"]:
-        linhas.append(f"Dispositivo OpenCL: {r['dispositivo']} ({r['tipo']})")
+    if r["backend"]:
+        linhas.append(f"Backend do motor: {r['backend']}")
     linhas.append(f"Detalhe: {r['mensagem']}")
     if mbs is not None:
         if mbs > 0:
-            linhas.append(f"Velocidade de envio de dados: {mbs:,.0f} MB/s")
-            linhas.append("(Isso mede so o envio de dados ao hardware. Nao e FPS de jogo.)")
+            linhas.append(f"Velocidade de processamento: {mbs:,.0f} MB/s")
+            linhas.append("(Mede so o processamento do motor. Nao e FPS de jogo.)")
         else:
             linhas.append("Teste de velocidade: falhou.")
     return "\n".join(linhas)
 
 
 def desligar(r):
-    if r and r.get("motor") is not None:
+    """Desliga o motor, se ele foi ligado."""
+    if r and r.get("sessao") is not None:
         try:
-            r["motor"].desligarMotorGrafico()
+            r["sessao"].close()
         except Exception:
             pass
+        r["sessao"] = None
 
 
 # ----------------------------- MODO TEXTO -----------------------------
 
 def modo_texto():
     r = verificar()
-    mbs = testar_velocidade(r["motor"]) if r["nivel"] != "nao" else None
+    mbs = testar_velocidade(r) if r["nivel"] != "nao" else None
     print(montar_relatorio(r, mbs))
     desligar(r)
     return 1 if r["nivel"] == "nao" else 0
@@ -132,7 +180,7 @@ def abrir_janela():
     from tkinter import ttk
 
     root = tk.Tk()
-    root.title(f"CPU and GPU Pipeline {VERSAO}")
+    root.title("CPU and GPU Pipeline")
     root.geometry("600x560")
     root.minsize(520, 480)
 
@@ -211,7 +259,6 @@ def abrir_janela():
         escrever(montar_relatorio(r, mbs))
 
     def ao_verificar(r):
-        desligar(estado["r"])
         estado["r"], estado["mbs"] = r, None
         mostrar(r)
 
@@ -220,6 +267,11 @@ def abrir_janela():
         mostrar(estado["r"], mbs)
 
     def acao_verificar():
+        # O motor e unico (global) na biblioteca. Por isso desligamos o motor
+        # antigo ANTES de ligar um novo; do contrario, desligar depois
+        # pararia o motor que acabamos de ligar.
+        desligar(estado["r"])
+        estado["r"] = None
         trabalhar(verificar, ao_verificar)
 
     def acao_testar():
@@ -230,7 +282,7 @@ def abrir_janela():
         if r["nivel"] == "nao":  # mantem o diagnostico na tela
             escrever(montar_relatorio(r) + "\n\nO teste de velocidade so roda em PCs compativeis.")
             return
-        trabalhar(lambda: testar_velocidade(r["motor"]), ao_testar)
+        trabalhar(lambda: testar_velocidade(r), ao_testar)
 
     def acao_copiar():
         if not estado["r"]:

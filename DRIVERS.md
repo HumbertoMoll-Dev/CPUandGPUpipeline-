@@ -1,7 +1,8 @@
 # Drivers e ferramentas
 
-O projeto usa **OpenCL**. Ele funciona se o PC tiver um driver OpenCL instalado.
-Sem driver, o programa avisa "Nenhum driver OpenCL instalado" e nao trava.
+O projeto usa **OpenCL** para acelerar o processamento com a GPU.
+Sem driver OpenCL ele **continua funcionando pela CPU** (mais lento), e o `app.py`
+mostra "Funciona sem GPU". Nao trava.
 
 > Baixe drivers **somente nos sites oficiais** .
 > Nunca baixe "driver" de link de comentario, anuncio ou site desconhecido.
@@ -33,10 +34,10 @@ Para conferir se o PC enxerga o OpenCL, rode `clinfo`.
 ```
 pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-opencl-headers mingw-w64-x86_64-opencl-icd make
 ```
-3. Coloque `C:\msys64\mingw64\bin` no PATH e rode `build.bat` (ou `build.bat exe`).
+3. Coloque `C:\msys64\mingw64\bin` no PATH e rode `build.bat`.
 
 > O modo "CPU de fallback" no Windows so funciona se houver um runtime OpenCL de CPU instalado.
-> Sem GPU e sem runtime, o programa avisa que nao ha driver.
+> Sem GPU e sem runtime OpenCL, o motor usa a CPU nativa.
 
 ## macOS
 A Apple abandonou o OpenCL (descontinuado). O Makefile ja tem o caminho do macOS,

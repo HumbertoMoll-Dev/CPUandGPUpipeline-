@@ -1,32 +1,35 @@
-
-
-
 # CPUandGPUpipeline
 
-![version](https://img.shields.io/badge/version-2.2.0-blue)
+![version](https://img.shields.io/badge/version-2.2.1-blue)
 ![license](https://img.shields.io/badge/license-MPL--2.0-green)
 
-Pipeline experimental de processamento vetorial com C++17, fila SPSC Producer-Consumer, worker thread, OpenCL opcional, fallback CPU nativo e modo hibrido CPU+GPU para lotes grandes. Nao e um renderizador nem implementa Ray Tracing.
+Pipeline experimental de processamento vetorial com C++17, fila SPSC
+(Producer-Consumer), worker thread, OpenCL opcional, fallback para CPU nativa e
+modo híbrido CPU+GPU para lotes grandes. Não é um renderizador e não implementa
+Ray Tracing.
 
-## Arquitetura 2.2.0
+## Como funciona
 
 1. A API C recebe um vetor de `float` e um fator de escala.
 2. A thread chamadora publica uma tarefa na fila circular SPSC.
-3. Uma thread consumidora retira a tarefa e executa o kernel OpenCL, quando disponivel.
-4. Se houver GPU OpenCL e o lote tiver pelo menos 8.192 valores, a tarefa e dividida: CPU nativa e GPU processam partes diferentes em paralelo.
-5. Para lotes menores, usa OpenCL; se OpenCL nao estiver compilado, nao houver dispositivo ou a execucao falhar, usa CPU nativa.
-6. O resultado e reunido e devolvido ao chamador.
+3. Uma thread consumidora retira a tarefa e a processa.
+4. Se houver GPU OpenCL e o lote tiver pelo menos 8.192 valores, a tarefa é
+   dividida: CPU nativa e GPU processam partes diferentes em paralelo (`HYBRID`).
+5. Para lotes menores usa OpenCL. Se o OpenCL não estiver compilado, não houver
+   dispositivo ou a execução falhar, usa a CPU nativa.
+6. O resultado é reunido e devolvido ao chamador.
 
-A fila e estritamente SPSC. A API serializa as chamadas de produtores externos para preservar esse contrato.
+A fila é estritamente SPSC (um produtor, um consumidor). A API serializa as
+chamadas de produtores externos para preservar esse contrato.
 
 ## Requisitos
 
 - C++17 (GCC, Clang ou MinGW recente)
 - GNU Make no Linux/macOS (opcional no Windows)
-- Python 3.8+ para interface e testes
-- OpenCL SDK/runtime opcional para aceleracao via OpenCL
+- Python 3.8+ para a interface e os testes (`tkinter` para a janela do `app.py`)
+- OpenCL SDK/runtime opcional. Sem OpenCL o projeto compila e roda pela CPU.
 
-Sem OpenCL, o projeto continua compilando e executa pelo fallback CPU nativo.
+Mais detalhes sobre drivers em [DRIVERS.md](DRIVERS.md).
 
 ## Compilar
 
@@ -38,82 +41,89 @@ make
 make test
 ```
 
-O Makefile detecta OpenCL via `pkg-config`. Para compilar sem OpenCL, basta nao ter o pacote de desenvolvimento OpenCL instalado.
+O Makefile detecta o OpenCL via `pkg-config`. Para compilar sem OpenCL, basta não
+ter o pacote de desenvolvimento OpenCL instalado.
 
 Windows (MinGW):
 
 ```bat
 build.bat
-python main.py
 ```
 
-Para habilitar OpenCL no Windows, configure `OPENCL_ROOT` para o diretorio do SDK, contendo `include` e `lib`.
+Para habilitar o OpenCL no Windows, defina `OPENCL_ROOT` com a pasta do SDK
+(contendo `include` e `lib`).
 
 ## Executar
 
 ```sh
-python main.py
-python main.py --scale 3 1 2 3 4
+python main.py                      # exemplo simples (padrão: escala 2 em 1..6)
+python main.py --scale 3 1 2 3 4    # escolhendo escala e valores
+python app.py                       # janela: verifica o PC e mede a velocidade
+python app.py --texto               # o mesmo, no terminal
 ```
 
-O exemplo multiplica cada valor pelo fator escolhido. O backend ativo e impresso no terminal.
+O backend ativo aparece no resultado: `CPU`, `GPU`, `OPENCL_CPU` ou `HYBRID`.
 
 ## API C
 
-- `bool ligarMotorGrafico()` — inicia o worker.
-- `int processarGeometria(const float* entrada, size_t tamanho, float* saida, float escala)` — processa o vetor. Retorno `0` indica sucesso; valores negativos indicam entrada invalida, escala nao finita, falha ao iniciar ou interrupcao.
-- `const char* obterBackend()` — retorna `CPU` ou `OpenCL`.
-- `const char* obterVersao()` — retorna a versao compilada.
-- `void desligarMotorGrafico()` — encerra o worker.
-- `enviarGeometria(...)` — funcao de compatibilidade da API 2.0.x; processa com escala 1 e descarta o resultado.
+| Função | O que faz |
+|---|---|
+| `bool ligarMotorGrafico()` | Inicia o worker. |
+| `int processarGeometria(entrada, tamanho, saida, escala)` | Processa o vetor e espera o resultado (síncrono). |
+| `uint64_t submeterGeometria(entrada, tamanho, escala)` | Copia os dados, enfileira e devolve um ID (`0` = falha ou fila cheia). |
+| `int coletarGeometria(id, saida, capacidade, &tamanho_saida, timeout_ms)` | Espera o resultado do ID e o copia para `saida`. |
+| `const char* obterBackend()` | `CPU`, `GPU`, `OPENCL_CPU` ou `HYBRID`. |
+| `const char* obterVersao()` | Versão compilada (lida do arquivo `VERSION`). |
+| `void desligarMotorGrafico()` | Encerra o worker. |
+| `enviarGeometria(...)` | Compatibilidade com a API 2.0.x: processa com escala 1 e descarta o resultado. |
 
-O limite defensivo atual e de 10 milhoes de elementos por chamada. A memoria de entrada e saida deve ser valida durante a chamada.
+A API aceita até **64 tarefas pendentes**. Ao atingir o limite, `submeterGeometria`
+devolve `0` na hora: colete resultados e tente de novo. O limite por chamada é de
+10 milhões de elementos. A memória de entrada e de saída deve ser válida durante
+a chamada.
+
+Códigos de retorno (`0` é sucesso):
+
+| Código | Significado |
+|---|---|
+| `-1` | Entrada inválida (ponteiro nulo, tamanho 0 ou acima do limite) |
+| `-2` | Escala não finita (NaN ou infinito) |
+| `-3` | Falha ao iniciar o motor ou ao submeter a tarefa |
+| `-4` | Tempo esgotado: o resultado ainda não ficou pronto (a tarefa continua pendente) |
+| `-5` | Buffer de saída pequeno demais ou tamanho inconsistente |
+| `-6` | Falha ao processar a tarefa (inclui falta de memória) |
+| `-7` | Erro interno inesperado |
+
+Em Python use `PipelineSession.submit()` e `PipelineSession.collect(task_id)`
+(veja `main.py`).
 
 ## Testes
 
-`make test` compila a biblioteca e executa testes Python contra a API real. Em CI, o workflow instala PoCL para exercitar o caminho OpenCL em CPU quando o runner oferece o runtime.
+```sh
+make test
+```
 
-## Versoes
+Compila a biblioteca e roda os testes Python (`test_pipeline.py` e `test_app.py`)
+contra a API real, mais o teste da fila SPSC (`test_spsc.cpp`, 100.000 itens em
+ordem). Para exigir que o caminho OpenCL seja realmente usado (e não o fallback),
+defina `PIPELINE_REQUIRE_OPENCL=1`. No GitHub, o workflow `build.yml` instala o
+PoCL (OpenCL em CPU) para exercitar esse caminho.
 
-A versao oficial fica em `VERSION`. O historico esta em `CHANGELOG.md`.
+Um teste que retorna backend `CPU` valida apenas o fallback, não o kernel OpenCL.
 
-## Licenca
+## Arquivos
 
-Mozilla Public License 2.0. Consulte `LICENSE`.
+| Arquivo | Para que serve |
+|---|---|
+| `processamento.cpp` / `processamento.h` | Motor em C++ (fila SPSC, worker, OpenCL, API C) |
+| `main.py` | Carrega a biblioteca e oferece `PipelineSession` |
+| `app.py` | Verificador de compatibilidade e teste de velocidade (janela ou terminal) |
+| `test_pipeline.py`, `test_app.py`, `test_spsc.cpp` | Testes |
+| `Makefile`, `build.bat` | Compilação (Linux/macOS e Windows) |
+| `VERSION` | Versão oficial do projeto |
+| `CHANGELOG.md` | Histórico de mudanças |
+| `DRIVERS.md` | Drivers e ferramentas |
 
+## Licença
 
-## v2.2.0 — estabilidade e concorrência
-
-Esta versão corrige a publicação concorrente do backend, garante a finalização
-da thread auxiliar no modo híbrido e impede que exceções C++ atravessem a API C.
-Os nomes de backend retornados por `obterBackend()` são `CPU`, `GPU`,
-`OPENCL_CPU` ou `HYBRID`.
-
-### Limites conhecidos
-A chamada `processarGeometria()` permanece síncrona. A submissão é serializada
-para manter seguro o contrato de produtor único da fila SPSC. Uma API realmente
-assíncrona, com múltiplas tarefas pendentes e coleta por identificador, fica
-reservada para uma versão futura.
-
-### Testes
-Execute `make test`. Para testar o caminho GPU de verdade, compile com OpenCL
-disponível e confirme que `obterBackend()` retorna `GPU` ou `HYBRID`.
-Um teste que retorna `CPU` valida apenas o fallback, não o kernel OpenCL.
-
-
-## API assincrona (2.2.0)
-
-A biblioteca agora oferece submissao e coleta por identificador:
-
-- `submeterGeometria(entrada, tamanho, escala)` copia os dados e retorna um ID.
-- `coletarGeometria(id, saida, capacidade, &tamanho_saida, timeout_ms)` aguarda
-  o resultado e o copia para o buffer fornecido.
-- `processarGeometria(...)` permanece como atalho sincrono compativel.
-
-A API aceita ate 64 tarefas pendentes por vez. Ao atingir o limite, uma nova
-submissao retorna ID `0` imediatamente; colete resultados e tente novamente.
-O limite evita crescimento ilimitado de memoria. A fila interna continua SPSC:
-as chamadas de submissao sao serializadas, mas o chamador pode deixar varias
-tarefas em andamento antes de coletar seus resultados.
-
-Em Python, use `PipelineSession.submit()` e `PipelineSession.collect(task_id)`.
+Mozilla Public License 2.0. Consulte [LICENSE](LICENSE).
